@@ -8,7 +8,7 @@
 
 ## Pokretanje
 
-1. Preuzmi **[Kestrel-Servis_v3.2.zip](https://github.com/seckestrel/kestrel-servis/raw/main/preuzmi/Kestrel-Servis_v3.2.zip)** (alat + LibreHardwareMonitor, spremno za USB).
+1. Preuzmi **[Kestrel-Servis_v3.3.zip](https://github.com/seckestrel/kestrel-servis/raw/main/preuzmi/Kestrel-Servis_v3.3.zip)** (alat + LibreHardwareMonitor, spremno za USB).
 2. Desni klik na ZIP → **Properties** → oznaci **Unblock** → OK, pa raspakuj (najbolje na USB).
 3. Dupli klik na **`Pokreni-Servis.bat`** (trazi Administrator prava).
 
@@ -20,6 +20,7 @@ Alat se sam azurira: pri pokretanju provjeri `verzija.json` u ovom repozitoriju 
 |---|---|
 | **Dijagnostika** | Brzi pregled sistema, SMART i temperature diskova, plavi ekrani sa savjetima, baterija, sigurnosna provjera |
 | **Senzori** | Kruzni mjeraci uzivo (CPU, RAM, GPU, disk), sve temperature i ventilatori preko LibreHardwareMonitora, CPU stres test |
+| **Sigurnost** | Sigurnosni audit sa ocjenom (0-100) i PDF izvjestajem; hardening jednim klikom (firewall, SMBv1, SmartScreen, AutoRun, PUA, LLMNR, Office makroi, anti-ransomware) |
 | **Optimizacija** | Programi pri pokretanju (ukljuci / iskljuci / obrisi), uklanjanje bloatware-a i reklama u Windowsu |
 | **Popravke** | DISM + SFC, CHKDSK, reset Windows Update-a, mreza i Wi-Fi, ciscenje sistema, **domena (Active Directory)** |
 | **Backup** | Drajveri, korisnicki podaci, Wi-Fi lozinke i licenca, BitLocker kljucevi, tacka vracanja |

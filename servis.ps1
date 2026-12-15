@@ -15,7 +15,7 @@
 
 # ============================ PODESAVANJA ============================
 $Firma   = 'KestrelTech'
-$Verzija = '3.2'
+$Verzija = '3.3'
 
 # Podaci firme za zaglavlje izvjestaja (prazno = ne prikazuje se).
 # Logo: stavi logo.png (ili .jpg) pored ove skripte i pojavice se u izvjestaju.
@@ -2171,6 +2171,360 @@ function Get-LogoDataUri {
     return ('data:{0};base64,{1}' -f $mime, [Convert]::ToBase64String([System.IO.File]::ReadAllBytes($f.FullName)))
 }
 
+# =====================================================================
+#  v3.3: SIGURNOSNI AUDIT (health score) + HARDENING
+# =====================================================================
+function Get-RegVal {
+    param([string]$Path, [string]$Name)
+    try { return (Get-ItemProperty -Path $Path -Name $Name -ErrorAction Stop).$Name } catch { return $null }
+}
+
+# Jedna stavka audita. Earned/Max se koriste za ocjenu (INFO ima Max=0).
+function New-Audit {
+    param([string]$Oblast, [string]$Nivo, [string]$Nalaz, [string]$Preporuka = '', [int]$Earned = 0, [int]$Max = 0)
+    [pscustomobject]@{ Oblast = $Oblast; Nivo = $Nivo; Nalaz = $Nalaz; Preporuka = $Preporuka; Earned = $Earned; Max = $Max }
+}
+
+function Get-AuditFindings {
+    $f = New-Object System.Collections.Generic.List[object]
+    $add = { param($o, $n, $t, $p, $e, $m) $f.Add((New-Audit $o $n $t $p $e $m)) }
+
+    # --- Windows Update ---
+    try {
+        $last = @(Get-HotFix -ErrorAction Stop | Where-Object { $_.InstalledOn } | Sort-Object InstalledOn -Descending | Select-Object -First 1).InstalledOn
+        if ($last) {
+            $days = [int]((Get-Date) - $last).TotalDays
+            if ($days -le 45)      { & $add 'Windows Update' 'OK'         ('Zadnja zakrpa prije {0} dana' -f $days) '' 10 10 }
+            elseif ($days -le 90)  { & $add 'Windows Update' 'UPOZORENJE' ('Zadnja zakrpa prije {0} dana' -f $days) 'Pokreni Windows Update.' 5 10 }
+            else                   { & $add 'Windows Update' 'KRITICNO'   ('Zadnja zakrpa prije {0} dana' -f $days) 'Sistem dugo nije azuriran - pokreni Windows Update.' 0 10 }
+        } else { & $add 'Windows Update' 'INFO' 'Datum zadnje zakrpe nije dostupan' '' 0 0 }
+    } catch { & $add 'Windows Update' 'INFO' 'Provjera nije uspjela' '' 0 0 }
+    if (Test-PendingReboot) { & $add 'Windows Update' 'INFO' 'Sistem ceka restart (zavrsetak update-a)' 'Restartuj racunar.' 0 0 }
+
+    # --- Antivirus / Defender ---
+    $av = @(Get-AntivirusInfo)
+    $avOn = @($av | Where-Object { $_.Aktivan -eq 'Da' })
+    if ($av.Count -eq 0)      { & $add 'Antivirus' 'KRITICNO' 'Antivirus nije pronadjen' 'Ukljuci Windows Defender ili instaliraj AV.' 0 12 }
+    elseif ($avOn.Count -eq 0){ & $add 'Antivirus' 'KRITICNO' ('Nijedan AV nije aktivan ({0})' -f (($av.Antivirus) -join ', ')) 'Ukljuci zastitu u realnom vremenu.' 0 12 }
+    else {
+        $stale = @($avOn | Where-Object { $_.Definicije -ne 'Azurne' })
+        if ($stale.Count) { & $add 'Antivirus' 'UPOZORENJE' ('{0} aktivan, definicije zastarjele' -f $avOn[0].Antivirus) 'Azuriraj definicije.' 7 12 }
+        else { & $add 'Antivirus' 'OK' ('{0} aktivan, definicije azurne' -f $avOn[0].Antivirus) '' 12 12 }
+    }
+    $mp = $null
+    try { if (Get-Command Get-MpComputerStatus -ErrorAction SilentlyContinue) { $mp = Get-MpComputerStatus -ErrorAction Stop } } catch {}
+    if ($mp) {
+        if ($mp.RealTimeProtectionEnabled) { & $add 'Defender real-time' 'OK' 'Zastita u realnom vremenu ukljucena' '' 6 6 }
+        else { & $add 'Defender real-time' 'KRITICNO' 'Zastita u realnom vremenu ISKLJUCENA' 'Ukljuci real-time protection.' 0 6 }
+        if ($null -ne $mp.PUAProtection -and "$($mp.PUAProtection)" -ne 'Disabled') { & $add 'Defender PUA' 'OK' 'Zastita od nezeljenih programa (PUA) ukljucena' '' 3 3 }
+        else { & $add 'Defender PUA' 'UPOZORENJE' 'PUA zastita iskljucena' 'Hardening > PUA zastita.' 0 3 }
+    }
+
+    # --- Firewall ---
+    try {
+        $fw = @(Get-NetFirewallProfile -ErrorAction Stop)
+        $off = @($fw | Where-Object { -not $_.Enabled })
+        if ($off.Count -eq 0) { & $add 'Firewall' 'OK' 'Firewall ukljucen na svim profilima' '' 10 10 }
+        else { & $add 'Firewall' 'KRITICNO' ('Firewall iskljucen: {0}' -f (($off.Name) -join ', ')) 'Hardening > Upali firewall.' 0 10 }
+    } catch { & $add 'Firewall' 'INFO' 'Status firewalla nije dostupan' '' 0 0 }
+
+    # --- UAC ---
+    $lua = Get-RegVal 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' 'EnableLUA'
+    if ($lua -eq 1) { & $add 'UAC' 'OK' 'Kontrola korisnickih naloga (UAC) ukljucena' '' 6 6 }
+    else { & $add 'UAC' 'KRITICNO' 'UAC iskljucen' 'Ukljuci UAC (EnableLUA=1) i restartuj.' 0 6 }
+
+    # --- BitLocker (sistemska particija) ---
+    $bl = Get-BitLockerText
+    if ($bl -match 'UKLJUCEN') { & $add 'BitLocker' 'OK' ('Enkripcija sistemskog diska: {0}' -f $bl) '' 6 6 }
+    elseif ($bl -match 'Iskljucen') { & $add 'BitLocker' 'UPOZORENJE' 'Sistemski disk nije enkriptovan' 'Razmotri BitLocker (zasticuje podatke pri kradji).' 2 6 }
+    else { & $add 'BitLocker' 'INFO' $bl '' 0 0 }
+
+    # --- SMBv1 ---
+    try {
+        $smb1 = $null
+        if (Get-Command Get-SmbServerConfiguration -ErrorAction SilentlyContinue) { $smb1 = (Get-SmbServerConfiguration -ErrorAction Stop).EnableSMB1Protocol }
+        if ($null -eq $smb1) {
+            $feat = Get-WindowsOptionalFeature -Online -FeatureName SMB1Protocol -ErrorAction Stop
+            $smb1 = ("$($feat.State)" -eq 'Enabled')
+        }
+        if ($smb1) { & $add 'SMBv1' 'KRITICNO' 'SMBv1 je UKLJUCEN (stari ranjivi protokol, WannaCry)' 'Hardening > Iskljuci SMBv1.' 0 8 }
+        else { & $add 'SMBv1' 'OK' 'SMBv1 iskljucen' '' 8 8 }
+    } catch { & $add 'SMBv1' 'INFO' 'Status SMBv1 nije dostupan' '' 0 0 }
+
+    # --- RDP ---
+    $deny = Get-RegVal 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server' 'fDenyTSConnections'
+    if ($deny -eq 0) {
+        $nla = Get-RegVal 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' 'UserAuthentication'
+        $exposed = $false
+        try { $exposed = [bool](@(Get-NetFirewallRule -ErrorAction Stop | Where-Object { $_.Enabled -eq 'True' -and $_.Direction -eq 'Inbound' -and $_.Action -eq 'Allow' } | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue | Where-Object { "$($_.LocalPort)" -eq '3389' }).Count) } catch {}
+        if ($nla -eq 1) { & $add 'RDP' 'UPOZORENJE' ('Udaljena radna povrsina (RDP) UKLJUCENA, NLA da{0}' -f $(if ($exposed) { ', port otvoren u firewallu' } else { '' })) 'Ako se ne koristi, iskljuci RDP; inace ogranici na VPN/LAN.' 2 6 }
+        else { & $add 'RDP' 'KRITICNO' 'RDP ukljucen BEZ Network Level Authentication' 'Ukljuci NLA ili iskljuci RDP.' 0 6 }
+    } else { & $add 'RDP' 'OK' 'Udaljena radna povrsina (RDP) iskljucena' '' 6 6 }
+
+    # --- Nalozi ---
+    try {
+        $users = @(Get-LocalUser -ErrorAction Stop)
+        $guest = $users | Where-Object { $_.SID -like 'S-1-5-*-501' } | Select-Object -First 1
+        if ($guest -and $guest.Enabled) { & $add 'Nalozi' 'UPOZORENJE' 'Guest nalog je ukljucen' 'Iskljuci Guest nalog.' 0 4 }
+        else { & $add 'Nalozi' 'OK' 'Guest nalog iskljucen' '' 4 4 }
+        $noPw = @($users | Where-Object { $_.Enabled -and -not $_.PasswordRequired -and $_.SID -like 'S-1-5-21-*' -and $_.Name -notmatch 'DefaultAccount|WDAGUtilityAccount' })
+        if ($noPw.Count) { & $add 'Nalozi' 'KRITICNO' ('Nalog bez obavezne lozinke: {0}' -f (($noPw.Name) -join ', ')) 'Postavi lozinku na te naloge.' 0 6 }
+        else { & $add 'Nalozi' 'OK' 'Svi aktivni nalozi traze lozinku' '' 6 6 }
+    } catch { & $add 'Nalozi' 'INFO' 'Lokalni nalozi nisu dostupni' '' 0 0 }
+
+    # --- Autologon sa lozinkom u registru (flag, bez ispisa vrijednosti) ---
+    $autoAdmin = Get-RegVal 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' 'AutoAdminLogon'
+    $defPw = Get-RegVal 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' 'DefaultPassword'
+    if ("$autoAdmin" -eq '1' -and $defPw) { & $add 'Autologon' 'KRITICNO' 'Automatska prijava sa lozinkom u CISTOM TEKSTU u registru' 'Iskljuci autologon ili koristi Sysinternals Autologon (sifruje lozinku).' 0 5 }
+    else { & $add 'Autologon' 'OK' 'Nema lozinke u cistom tekstu za autologon' '' 5 5 }
+
+    # --- AutoRun / AutoPlay (USB) ---
+    $nd = Get-RegVal 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer' 'NoDriveTypeAutoRun'
+    if ($null -ne $nd -and ([int]$nd -band 0xFF) -eq 0xFF) { & $add 'AutoRun (USB)' 'OK' 'AutoRun/AutoPlay iskljucen za sve diskove' '' 4 4 }
+    else { & $add 'AutoRun (USB)' 'UPOZORENJE' 'AutoRun/AutoPlay nije potpuno iskljucen' 'Hardening > Iskljuci AutoRun za USB.' 0 4 }
+
+    # --- SmartScreen ---
+    $ss = Get-RegVal 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer' 'SmartScreenEnabled'
+    if ("$ss" -match 'RequireAdmin|Prompt|On') { & $add 'SmartScreen' 'OK' ('SmartScreen ukljucen ({0})' -f $ss) '' 4 4 }
+    else { & $add 'SmartScreen' 'UPOZORENJE' 'SmartScreen nije potvrdjeno ukljucen' 'Hardening > Upali SmartScreen.' 1 4 }
+
+    # --- Programi za daljinski pristup (anti-prevara) ---
+    $pat = 'AnyDesk|TeamViewer|RustDesk|UltraViewer|Supremo|ScreenConnect|ConnectWise|LogMeIn|Ammyy|RemotePC|Splashtop|Zoho Assist|AeroAdmin|Radmin|Remote Utilities'
+    $remote = @(Get-InstalledPrograms -Quick | Where-Object { $_.Naziv -match $pat })
+    if ($remote.Count) { & $add 'Daljinski pristup' 'UPOZORENJE' ('Instaliran alat za daljinski pristup: {0}' -f (($remote.Naziv | Select-Object -Unique) -join ', ')) 'Provjeri sa klijentom da li zna za ovo (cesto kod prevara).' 0 4 }
+    else { & $add 'Daljinski pristup' 'OK' 'Nema poznatih alata za daljinski pristup' '' 4 4 }
+
+    # --- Hosts / Proxy hijack ---
+    $hosts = @(Get-Content "$env:windir\System32\drivers\etc\hosts" -ErrorAction SilentlyContinue | Where-Object { $_ -match '^\s*[^#\s]' })
+    $bad = @($hosts | Where-Object { $_ -notmatch '127\.0\.0\.1|::1' })
+    if ($bad.Count) { & $add 'Hosts fajl' 'UPOZORENJE' ('{0} preusmjerenja u hosts fajlu' -f $bad.Count) 'Provjeri unose (mogu blokirati update/AV ili krasti promet).' 0 3 }
+    else { & $add 'Hosts fajl' 'OK' 'Hosts fajl cist' '' 3 3 }
+    $isx = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue
+    if ($isx.ProxyEnable -eq 1 -or $isx.AutoConfigURL) { & $add 'Proxy' 'UPOZORENJE' ('Proxy podesen: {0}{1}' -f [string]$isx.ProxyServer, [string]$isx.AutoConfigURL) 'Provjeri da proxy nije podmetnut.' 0 3 }
+    else { & $add 'Proxy' 'OK' 'Proxy nije podesen' '' 3 3 }
+
+    return $f
+}
+
+function New-AuditReport {
+    param($Findings, [int]$Score)
+    $sys = Get-SystemData
+    $client = [string]$sync.Client
+    $ocjena = 'slabo'; $boja = '#b91c1c'
+    if ($Score -ge 85) { $ocjena = 'odlicno'; $boja = '#15803d' }
+    elseif ($Score -ge 70) { $ocjena = 'dobro'; $boja = '#2f81f7' }
+    elseif ($Score -ge 50) { $ocjena = 'osrednje'; $boja = '#d29922' }
+
+    $rows = ($Findings | ForEach-Object {
+        $p = ''
+        if ($_.Preporuka) { $p = "<div class='rec'>" + (HtmlEnc $_.Preporuka) + '</div>' }
+        "<tr class='$($_.Nivo)'><td>$(HtmlEnc $_.Oblast)</td><td><b>$($_.Nivo)</b></td><td>$(HtmlEnc $_.Nalaz)$p</td></tr>"
+    }) -join ''
+    $todo = @($Findings | Where-Object { $_.Preporuka -and $_.Nivo -ne 'OK' } | ForEach-Object { "<li><b>$(HtmlEnc $_.Oblast):</b> $(HtmlEnc $_.Preporuka)</li>" })
+    $todoHtml = ''
+    if ($todo.Count) { $todoHtml = '<h2>Preporuceni koraci</h2><ul>' + ($todo -join '') + '</ul>' }
+    $logoUri = Get-LogoDataUri
+    $logoHtml = ''
+    if ($logoUri) { $logoHtml = "<img class='logo' src='$logoUri' alt=''>" }
+    $clientHtml = ''
+    if ($client) { $clientHtml = "<div class='sub'>Klijent: <b>$(HtmlEnc $client)</b></div>" }
+    $contact = (@($sync.FirmaAdresa, $sync.FirmaTelefon, $sync.FirmaEmail) | Where-Object { $_ } | ForEach-Object { HtmlEnc $_ }) -join ' &middot; '
+    $contactHtml = ''
+    if ($contact) { $contactHtml = "<span class='contact'>$contact</span>" }
+
+    $css = @"
+<style>
+*{box-sizing:border-box}
+body{font-family:"Segoe UI",Arial,sans-serif;margin:0;background:#f3f5f8;color:#1b2430}
+.wrap{max-width:1000px;margin:24px auto;background:#fff;padding:32px 36px;border-radius:12px;box-shadow:0 2px 14px rgba(0,0,0,.07)}
+.head{display:flex;justify-content:space-between;align-items:flex-start;border-bottom:3px solid #2f81f7;padding-bottom:16px;margin-bottom:6px}
+h1{margin:0;font-size:24px}
+.sub{color:#5b6573;margin-top:6px;font-size:14px}
+.brand{text-align:right;font-weight:700;color:#2f81f7;font-size:19px}
+.brand span{display:block;font-weight:400;color:#5b6573;font-size:13px;margin-top:4px}
+.brand span.contact{font-size:12px;margin-top:2px}
+.logo{max-height:56px;max-width:200px;display:block;margin:0 0 6px auto}
+.scorebox{display:flex;align-items:center;gap:22px;margin:22px 0}
+.score{width:120px;height:120px;border-radius:50%;display:flex;flex-direction:column;align-items:center;justify-content:center;color:#fff;background:$boja}
+.score b{font-size:40px;line-height:1}
+.score span{font-size:12px;opacity:.9}
+.scoretxt{font-size:15px;color:#3a4654}
+h2{font-size:14px;margin:26px 0 10px;color:#2f81f7;text-transform:uppercase;letter-spacing:.05em}
+table{border-collapse:collapse;width:100%;font-size:13px}
+th,td{border:1px solid #e1e5eb;padding:7px 9px;text-align:left;vertical-align:top}
+th{background:#f1f4f8;font-weight:600}
+tr.KRITICNO td{background:#fde4e2} tr.UPOZORENJE td{background:#fff3d6} tr.OK td{background:#e3f6e8} tr.INFO td{background:#eef1f5}
+.rec{color:#7a2a2a;font-size:12px;margin-top:3px}
+ul{font-size:13px} li{margin:4px 0}
+.foot{margin-top:30px;color:#8a93a0;font-size:12px;text-align:center}
+@media print{body{background:#fff}.wrap{box-shadow:none;margin:0;max-width:none;padding:0}}
+</style>
+"@
+    $page = @"
+<!DOCTYPE html>
+<html lang="bs"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sigurnosni audit - $(HtmlEnc $sys.Racunar)</title>
+$css
+</head><body><div class="wrap">
+<div class="head">
+  <div><h1>Sigurnosni audit</h1>$clientHtml
+  <div class="sub">$(HtmlEnc "$($sys.Proizvodjac) $($sys.Model)") &middot; $(HtmlEnc $sys.Windows)</div></div>
+  <div class="brand">$logoHtml$(HtmlEnc $Firma)$contactHtml<span>$(Get-Date -Format 'dd.MM.yyyy HH:mm')</span></div>
+</div>
+<div class="scorebox">
+  <div class="score"><b>$Score</b><span>/ 100</span></div>
+  <div class="scoretxt">Sigurnosna ocjena sistema: <b>$ocjena</b>.<br>Nize su nalazi po oblastima; crveno je kriticno, zuto za popravku.</div>
+</div>
+$todoHtml
+<h2>Detaljni nalazi</h2>
+<table><tr><th style="width:150px">Oblast</th><th style="width:110px">Status</th><th>Nalaz / preporuka</th></tr>$rows</table>
+<div class="foot">Generisao $(HtmlEnc $Firma) Servis Toolkit v$Verzija &middot; informativni audit, ne zamjenjuje potpunu bezbjednosnu reviziju</div>
+</div></body></html>
+"@
+    $base = 'Sigurnosni_audit_{0}_{1}' -f $PC, (Get-Date -Format 'yyyy-MM-dd_HH-mm')
+    $htmlPath = Join-Path $ReportDir ($base + '.html')
+    [System.IO.File]::WriteAllText($htmlPath, $page, (New-Object System.Text.UTF8Encoding($true)))
+    $pdfPath = $null
+    if ($sync.GenerisiPDF) {
+        $pp = Join-Path $ReportDir ($base + '.pdf')
+        if (Convert-HtmlToPdf $htmlPath $pp) { $pdfPath = $pp }
+    }
+    if ($sync.SessionDir) {
+        try {
+            New-Item -ItemType Directory -Path $sync.SessionDir -Force | Out-Null
+            Copy-Item -LiteralPath $htmlPath -Destination $sync.SessionDir -Force
+            if ($pdfPath) { Copy-Item -LiteralPath $pdfPath -Destination $sync.SessionDir -Force }
+        } catch {}
+    }
+    if ($pdfPath) { return $pdfPath }
+    return $htmlPath
+}
+
+function Task-SecurityAudit {
+    Add-DoneKey 'audit'
+    Log 'Provjeravam sigurnosne postavke sistema...' 'dim'
+    $find = @(Get-AuditFindings)
+    $maxSum = ($find | Measure-Object -Property Max -Sum).Sum
+    $earn   = ($find | Measure-Object -Property Earned -Sum).Sum
+    $score  = 0
+    if ($maxSum -gt 0) { $score = [int][math]::Round($earn / $maxSum * 100) }
+
+    Section 'Nalazi'
+    foreach ($x in $find) {
+        $lvl = switch ($x.Nivo) { 'KRITICNO' { 'err' } 'UPOZORENJE' { 'warn' } 'OK' { 'ok' } default { 'info' } }
+        Log ('{0,-18} {1}' -f $x.Oblast, $x.Nalaz) $lvl
+        if ($x.Preporuka -and $x.Nivo -ne 'OK') { Log ('    -> ' + $x.Preporuka) 'dim' }
+    }
+    $crit = @($find | Where-Object { $_.Nivo -eq 'KRITICNO' }).Count
+    $warn = @($find | Where-Object { $_.Nivo -eq 'UPOZORENJE' }).Count
+    Section 'Ocjena'
+    $slvl = 'ok'; if ($score -lt 50) { $slvl = 'err' } elseif ($score -lt 85) { $slvl = 'warn' }
+    Log ('Sigurnosna ocjena: {0}/100   (kriticno: {1}, upozorenja: {2})' -f $score, $crit, $warn) $slvl
+
+    $out = New-AuditReport $find $score
+    Log "Izvjestaj: $out" 'ok'
+    try { Start-Process $out } catch {}
+    Add-Done ('Sigurnosni audit - ocjena {0}/100 ({1} kriticno, {2} upozorenja)' -f $score, $crit, $warn) 'audit'
+    $tip = 'Najveci dio je u redu.'
+    if ($crit) { $tip = 'Ima kriticnih stavki - vidi crveno u izvjestaju; dio popravlja Hardening.' }
+    elseif ($warn) { $tip = 'Ima stavki za popravku - dio rjesava Hardening jednim klikom.' }
+    $sync.ResultMsg = "Sigurnosni audit zavrsen.`n`nOcjena: $score/100`nKriticno: $crit, upozorenja: $warn`n`n$tip`nIzvjestaj je otvoren i sacuvan u folderu izvjestaja."
+}
+
+# ---------------------------------------------------------------------
+#  HARDENING (zastita jednim klikom)
+# ---------------------------------------------------------------------
+function Set-Reg {
+    param([string]$Path, [string]$Name, $Value, [string]$Type = 'DWord')
+    if (-not (Test-Path -LiteralPath $Path)) { New-Item -Path $Path -Force -ErrorAction Stop | Out-Null }
+    New-ItemProperty -Path $Path -Name $Name -Value $Value -PropertyType $Type -Force -ErrorAction Stop | Out-Null
+}
+
+function Invoke-HardenItem {
+    param([string]$Key)
+    switch ($Key) {
+        'firewall' {
+            try { Set-NetFirewallProfile -All -Enabled True -ErrorAction Stop; Log 'Firewall ukljucen na svim profilima.' 'ok'; return $true }
+            catch { Run-Native 'netsh.exe' @('advfirewall', 'set', 'allprofiles', 'state', 'on') | Out-Null; Log 'Firewall ukljucen (netsh).' 'ok'; return $true }
+        }
+        'smb1' {
+            $ok = $false
+            try { Set-SmbServerConfiguration -EnableSMB1Protocol $false -Force -ErrorAction Stop; $ok = $true } catch {}
+            try { Disable-WindowsOptionalFeature -Online -FeatureName SMB1Protocol -NoRestart -ErrorAction Stop | Out-Null; $ok = $true } catch {}
+            if ($ok) { Log 'SMBv1 iskljucen (preporucen restart).' 'ok'; return $true }
+            Log 'SMBv1 nije moguce iskljuciti na ovom sistemu.' 'warn'; return $false
+        }
+        'smartscreen' {
+            Set-Reg 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer' 'SmartScreenEnabled' 'RequireAdmin' 'String'
+            Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System' 'EnableSmartScreen' 1
+            Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System' 'ShellSmartScreenLevel' 'Block' 'String'
+            Log 'SmartScreen ukljucen.' 'ok'; return $true
+        }
+        'autorun' {
+            Set-Reg 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer' 'NoDriveTypeAutoRun' 255
+            Set-Reg 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer' 'NoAutorun' 1
+            Log 'AutoRun/AutoPlay iskljucen za sve diskove (USB).' 'ok'; return $true
+        }
+        'pua' {
+            try { Set-MpPreference -PUAProtection Enabled -ErrorAction Stop; Log 'Defender PUA zastita ukljucena.' 'ok'; return $true }
+            catch { Log ('PUA zastita nije ukljucena: ' + $_.Exception.Message) 'warn'; return $false }
+        }
+        'llmnr' {
+            Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient' 'EnableMulticast' 0
+            Log 'LLMNR iskljucen (smanjuje mrezno prisluskivanje kredencijala).' 'ok'; return $true
+        }
+        'macros' {
+            $apps = 'Word', 'Excel', 'PowerPoint', 'Outlook', 'Access', 'Publisher'
+            $any = $false
+            foreach ($v in '16.0', '15.0') {
+                foreach ($a in $apps) {
+                    if (Test-Path -LiteralPath ("HKCU:\SOFTWARE\Microsoft\Office\{0}\{1}" -f $v, $a)) {
+                        Set-Reg ("HKCU:\SOFTWARE\Policies\Microsoft\Office\{0}\{1}\Security" -f $v, $a) 'blockcontentexecutionfrominternet' 1
+                        $any = $true
+                    }
+                }
+            }
+            if ($any) { Log 'Office makroi sa interneta blokirani (za trenutnog korisnika).' 'ok'; return $true }
+            Log 'Office nije pronadjen - preskacem blokadu makroa.' 'dim'; return $false
+        }
+        'cfa' {
+            try { Set-MpPreference -EnableControlledFolderAccess Enabled -ErrorAction Stop; Log 'Controlled Folder Access (anti-ransomware) ukljucen. Ako blokira legitiman program, dodaj ga u izuzetke.' 'ok'; return $true }
+            catch { Log ('Controlled Folder Access nije ukljucen: ' + $_.Exception.Message) 'warn'; return $false }
+        }
+    }
+    return $false
+}
+
+$HardenNames = @{
+    firewall = 'Upaljen Windows Firewall'; smb1 = 'Iskljucen SMBv1'; smartscreen = 'Upaljen SmartScreen';
+    autorun = 'Iskljucen AutoRun (USB)'; pua = 'Defender PUA zastita'; llmnr = 'Iskljucen LLMNR';
+    macros = 'Blokirani Office makroi sa interneta'; cfa = 'Controlled Folder Access'
+}
+
+function Task-Hardening {
+    param($Items)
+    $sel = @($Items | Where-Object { $_ -ne 'restore' })
+    if (@($Items) -contains 'restore') { Section 'Tacka vracanja'; Task-RestorePoint }
+    $done = New-Object System.Collections.Generic.List[string]
+    $fail = New-Object System.Collections.Generic.List[string]
+    $order = 'firewall', 'smb1', 'smartscreen', 'autorun', 'pua', 'llmnr', 'macros', 'cfa'
+    foreach ($k in $order) {
+        if ($sel -notcontains $k) { continue }
+        Section $HardenNames[$k]
+        $ok = $false
+        try { $ok = Invoke-HardenItem $k } catch { Log ('Greska: ' + $_.Exception.Message) 'err' }
+        if ($ok) { $done.Add($HardenNames[$k]) } else { $fail.Add($HardenNames[$k]) }
+    }
+    Section 'Rezultat'
+    Log ('Primijenjeno: {0}   |   nije: {1}' -f $done.Count, $fail.Count) $(if ($fail.Count) { 'warn' } else { 'ok' })
+    if ($done.Count) { Add-Done ('Hardening ({0}): {1}' -f $done.Count, ($done -join ', ')) 'hardening' }
+    $msg = "Hardening zavrsen.`n`n"
+    if ($done.Count) { $msg += "Primijenjeno:`n" + (($done | ForEach-Object { ' - ' + $_ }) -join "`n") + "`n`n" }
+    if ($fail.Count) { $msg += "Nije uspjelo:`n" + (($fail | ForEach-Object { ' - ' + $_ }) -join "`n") + "`n`n" }
+    if ($sel -contains 'smb1') { $msg += 'Napomena: za potpuno gasenje SMBv1 preporucen je restart.' }
+    $sync.ResultMsg = $msg.Trim()
+}
+
 function Task-Report {
     Add-DoneKey 'diag'
     Log 'Prikupljam podatke za izvjestaj...' 'dim'
@@ -3877,6 +4231,8 @@ $Actions = @(
     @{ G = 'DIJAGNOSTIKA'; Id = 'security';   T = 'Sigurnosna provjera';          I = 0xEA18; Tip = 'Antivirus, remote programi, startup, zakazani zadaci, hosts, proxy, admini, Defender scan.' },
     @{ G = 'OPTIMIZACIJA'; Id = 'startup';    T = 'Programi pri pokretanju';      I = 0xE7E8; Tip = 'Ukljuci / iskljuci / obrisi programe koji se pale sa Windowsom (kao Task Manager, ali za sve korisnike).' },
     @{ G = 'OPTIMIZACIJA'; Id = 'debloat';    T = 'Uklanjanje bloatware-a';       I = 0xE894; Tip = 'Candy Crush, TikTok, trial antivirusi, reklame u Windowsu... prikazuje samo ono sto je pronadjeno.' },
+    @{ G = 'SIGURNOST';    Id = 'secaudit';   T = 'Sigurnosni audit + ocjena';    I = 0xE9D2; Tip = 'Provjera zastite (Update, Defender, firewall, UAC, BitLocker, SMBv1, RDP, nalozi...) + PDF izvjestaj sa ocjenom.' },
+    @{ G = 'SIGURNOST';    Id = 'hardening';  T = 'Zastita (hardening)';          I = 0xE72E; Tip = 'Jednim klikom: firewall, SMBv1, SmartScreen, AutoRun, PUA, LLMNR, Office makroi, anti-ransomware.' },
     @{ G = 'POPRAVKE';     Id = 'repair';     T = 'Popravka sistema (DISM+SFC)';  I = 0xE90F; Tip = 'Popravka Windows image-a i sistemskih fajlova. 10-40 min.' },
     @{ G = 'POPRAVKE';     Id = 'chkdsk';     T = 'Provjera diska (CHKDSK)';      I = 0xE74E; Tip = 'Online provjera fajl sistema, po zelji zakazana popravka.' },
     @{ G = 'POPRAVKE';     Id = 'wureset';    T = 'Reset Windows Update';         I = 0xE777; Tip = 'Kad se update zaglavi ili javlja greske.' },
@@ -5415,6 +5771,24 @@ function Invoke-ActionCore {
         'package' { Start-Task 'Paket za testere' 'Task-SharePackage' }
         'startup' { Start-Task 'Programi pri pokretanju' 'Task-Startup' }
         'debloat' { Start-Task 'Trazim bloatware' 'Task-DebloatScan' }
+        'secaudit' { Start-Task 'Sigurnosni audit' 'Task-SecurityAudit' }
+        'hardening' {
+            $sel = Show-Checklist 'Zastita (hardening)' 'Izaberi zastite koje ce se primijeniti. Preporuceno je vec oznaceno.' @(
+                @{ K = 'restore';     T = 'Prvo napravi tacku vracanja sistema';                                  C = $true },
+                @{ K = 'firewall';    T = 'Upali Windows Firewall (svi profili)';                                 C = $true },
+                @{ K = 'smb1';        T = 'Iskljuci SMBv1 (stari ranjivi protokol)';                              C = $true },
+                @{ K = 'smartscreen'; T = 'Upali SmartScreen';                                                    C = $true },
+                @{ K = 'autorun';     T = 'Iskljuci AutoRun/AutoPlay za USB';                                     C = $true },
+                @{ K = 'pua';         T = 'Defender PUA zastita (nezeljeni programi)';                            C = $true },
+                @{ K = 'llmnr';       T = 'Iskljuci LLMNR (mrezno prisluskivanje kredencijala)';                 C = $false },
+                @{ K = 'macros';      T = 'Blokiraj Office makroe sa interneta';                                 C = $false },
+                @{ K = 'cfa';         T = 'Controlled Folder Access (anti-ransomware, moze blokirati programe)'; C = $false }
+            )
+            if (-not $sel) { return }
+            $apps = @($sel | Where-Object { $_ -ne 'restore' })
+            if ($apps.Count -eq 0) { Show-Info 'Nije izabrana nijedna zastita.'; return }
+            if (Ask ("Primijeniti {0} zastita na ovom racunaru?" -f $apps.Count) 'Hardening') { Start-Task 'Zastita (hardening)' 'Task-Hardening -Items $P.Items' @{ Items = $sel } }
+        }
         'quick'   { Start-Task 'Brzi pregled sistema' 'Task-Quick' }
         'report'  { Start-Task 'Izvjestaj za klijenta' 'Task-Report' }
         'disk'    { Start-Task 'Zdravlje diskova' 'Task-Disk' }
