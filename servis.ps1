@@ -15,7 +15,7 @@
 
 # ============================ PODESAVANJA ============================
 $Firma   = 'KestrelTech'
-$Verzija = '3.3'
+$Verzija = '3.4'
 
 # Podaci firme za zaglavlje izvjestaja (prazno = ne prikazuje se).
 # Logo: stavi logo.png (ili .jpg) pored ove skripte i pojavice se u izvjestaju.
@@ -145,6 +145,7 @@ $sync.ScriptPath     = $PSCommandPath
 $sync.UpdateInfo     = $null
 $sync.ShowUpdate     = $false
 $sync.AskRelaunch    = $false
+$sync.BenchLast      = $null
 
 # Sesija servisa se cuva na USB-u po racunaru (serijski broj), da se moze nastaviti nakon restarta
 $SerialRaw = ''
@@ -3109,6 +3110,415 @@ function Task-Auto {
     Log 'Automatski servis zavrsen. Preporuka: restartuj racunar.' 'ok'
 }
 
+# =====================================================================
+#  v3.4: BRZI POPRAVCI / MASTER IZVJESTAJ / INVENTAR / BENCHMARK /
+#        ZAKAZANO ODRZAVANJE / ALATI DOWNLOAD
+# =====================================================================
+
+# ---- BRZI POPRAVCI (svaki je jedan worker zadatak) ----
+$QuickFixNames = @{
+    spooler='Red za stampu / spooler'; explorer='Restart Explorera'; iconcache='Rebuild icon/thumbnail cache';
+    dns='Flush DNS'; iprenew='Obnova IP adrese'; winsock='Reset Winsock'; tcpip='Reset TCP/IP';
+    reregister='Popravka Start/Search/taskbar (re-register)'; searchidx='Reset Windows pretrage'; wukick='Restart Windows Update servisa';
+    gpupdate='Osvjezi grupne politike'; temp='Ocisti Temp'; timesync='Uskladi sat'; netreset='Brzi reset mreznog adaptera'
+}
+
+function Task-QuickFix {
+    param([string]$Fix)
+    switch ($Fix) {
+        'spooler' {
+            Stop-Service -Name Spooler -Force -ErrorAction SilentlyContinue
+            $q = "$env:windir\System32\spool\PRINTERS"
+            $n = @(Get-ChildItem -LiteralPath $q -File -ErrorAction SilentlyContinue).Count
+            Get-ChildItem -LiteralPath $q -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+            Start-Service -Name Spooler -ErrorAction SilentlyContinue
+            Log ('Spooler restartovan, obrisano {0} zaglavljenih dokumenata iz reda.' -f $n) 'ok'
+            Add-Done 'Popravka reda za stampu (spooler)' 'quickfix'
+        }
+        'explorer' {
+            Get-Process explorer -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 1
+            if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) { Start-Process explorer.exe }
+            Log 'Explorer (traka zadataka i radna povrsina) restartovan.' 'ok'
+        }
+        'iconcache' {
+            Get-Process explorer -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            $la = "$env:LOCALAPPDATA"
+            Remove-Item "$la\IconCache.db" -Force -ErrorAction SilentlyContinue
+            Remove-Item "$la\Microsoft\Windows\Explorer\iconcache_*.db" -Force -ErrorAction SilentlyContinue
+            Remove-Item "$la\Microsoft\Windows\Explorer\thumbcache_*.db" -Force -ErrorAction SilentlyContinue
+            Start-Process explorer.exe
+            Log 'Icon i thumbnail cache ocisten (ikone ce se ponovo izgraditi).' 'ok'
+            Add-Done 'Rebuild icon/thumbnail cache' 'quickfix'
+        }
+        'dns' { Run-Native 'ipconfig.exe' @('/flushdns') | Out-Null; Log 'DNS cache ociscen.' 'ok' }
+        'iprenew' {
+            Run-Native 'ipconfig.exe' @('/release') | Out-Null
+            Run-Native 'ipconfig.exe' @('/renew') | Out-Null
+            Run-Native 'ipconfig.exe' @('/flushdns') | Out-Null
+            Log 'IP adresa obnovljena i DNS ociscen.' 'ok'; Add-Done 'Obnova IP adrese' 'quickfix'
+        }
+        'winsock' { Run-Native 'netsh.exe' @('winsock', 'reset') | Out-Null; Log 'Winsock resetovan - RESTARTUJ racunar.' 'warn'; Add-Done 'Reset Winsock' 'quickfix' }
+        'tcpip'   { Run-Native 'netsh.exe' @('int', 'ip', 'reset') | Out-Null; Log 'TCP/IP resetovan - RESTARTUJ racunar.' 'warn'; Add-Done 'Reset TCP/IP' 'quickfix' }
+        'netreset' {
+            $a = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { "$($_.Status)" -eq 'Up' })
+            foreach ($ad in $a) { try { Restart-NetAdapter -Name $ad.Name -Confirm:$false -ErrorAction Stop; Log ('Adapter restartovan: ' + $ad.Name) 'ok' } catch { Log ('Ne mogu restartovati ' + $ad.Name) 'warn' } }
+            if ($a.Count -eq 0) { Log 'Nema aktivnog adaptera.' 'warn' }
+        }
+        'reregister' {
+            Log 'Ponovna registracija Windows aplikacija (Start/Search/taskbar) - moze potrajati minut...' 'dim'
+            try {
+                Get-AppxPackage -AllUsers -ErrorAction Stop | ForEach-Object {
+                    try { Add-AppxPackage -DisableDevelopmentMode -Register ("{0}\AppXManifest.xml" -f $_.InstallLocation) -ErrorAction Stop } catch {}
+                }
+                Log 'Windows aplikacije ponovo registrovane. Odjavi se i prijavi (ili restartuj).' 'ok'
+                Add-Done 'Popravka Start/Search/taskbar (re-register aplikacija)' 'quickfix'
+            } catch { Log ('Nije uspjelo: ' + $_.Exception.Message) 'err' }
+        }
+        'searchidx' {
+            Stop-Service -Name WSearch -Force -ErrorAction SilentlyContinue
+            try { Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows Search' 'SetupCompletedSuccessfully' 0 -ErrorAction Stop } catch {}
+            Start-Service -Name WSearch -ErrorAction SilentlyContinue
+            Log 'Windows pretraga resetovana - indeks se ponovo gradi u pozadini.' 'ok'
+            Add-Done 'Reset Windows pretrage' 'quickfix'
+        }
+        'wukick' {
+            foreach ($s in 'wuauserv', 'bits') { Restart-Service -Name $s -Force -ErrorAction SilentlyContinue }
+            Run-Native 'usoclient.exe' @('StartScan') 2>$null | Out-Null
+            Log 'Windows Update servisi restartovani i pokrenuta provjera.' 'ok'
+        }
+        'gpupdate' { Run-Native 'gpupdate.exe' @('/force') | Out-Null; Log 'Grupne politike osvjezene.' 'ok' }
+        'temp' {
+            $before = Get-FreeSpace
+            foreach ($p in @("$env:TEMP", "$env:windir\Temp")) {
+                if (Test-Path -LiteralPath $p) { Get-ChildItem -LiteralPath $p -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue }
+            }
+            $freed = [math]::Max(0, (Get-FreeSpace) - $before)
+            Log ('Temp ociscen (oslobodjeno ~{0}).' -f (Format-Size $freed)) 'ok'
+        }
+        'timesync' {
+            Start-Service -Name w32time -ErrorAction SilentlyContinue
+            Run-Native 'w32tm.exe' @('/resync', '/force') | Out-Null
+            Log 'Sat uskladjen sa internet serverom.' 'ok'
+        }
+        default { Log ('Nepoznat popravak: ' + $Fix) 'warn' }
+    }
+}
+
+# ---- MASTER IZVJESTAJ (sve u jednom) ----
+function New-MasterReport {
+    param($Sys, $Disks, $Vols, $Net, $Health, $SecFind, [int]$SecScore)
+    $client = [string]$sync.Client
+    $phone  = [string]$sync.Phone
+    $note   = [string]$sync.Note
+    $boja = '#b91c1c'; if ($SecScore -ge 85) { $boja = '#15803d' } elseif ($SecScore -ge 70) { $boja = '#2f81f7' } elseif ($SecScore -ge 50) { $boja = '#d29922' }
+
+    # prije/poslije
+    $cmpHtml = ''
+    $b = $sync.Baseline
+    if ($b) {
+        $a = Get-Snapshot
+        $rows = New-Object System.Collections.Generic.List[string]
+        $fd = [double]$a.FreeC - [double]$b.FreeC
+        $rows.Add((New-CmpRow 'Slobodan prostor na disku' (Format-Size $b.FreeC) (Format-Size $a.FreeC) (Format-SignedSize $fd) ($fd -ge 100MB) ($fd -le -100MB)))
+        $ds = [int]$a.StartupOn - [int]$b.StartupOn
+        $rows.Add((New-CmpRow 'Programi pri pokretanju' $b.StartupOn $a.StartupOn (Format-Signed $ds) ($ds -lt 0) ($ds -gt 0)))
+        $dp = [int]$a.Programs - [int]$b.Programs
+        $rows.Add((New-CmpRow 'Instalirani programi' $b.Programs $a.Programs (Format-Signed $dp) ($dp -lt 0) $false))
+        $cmpHtml = "<h2>Prije / poslije servisa</h2><table><tr><th>Stavka</th><th class='num'>Prije</th><th class='num'>Poslije</th><th class='num'>Razlika</th></tr>" + ($rows -join '') + '</table>'
+    }
+
+    # uradjeno
+    $done = @($sync.Done)
+    if ($done.Count) { $doneHtml = '<ul>' + (($done | ForEach-Object { "<li>$(HtmlEnc $_)</li>" }) -join '') + '</ul>' }
+    else { $doneHtml = "<p class='muted'>Samo dijagnostika - bez izmjena na sistemu.</p>" }
+    $noteHtml = ''
+    if ($note) { $noteHtml = "<p><b>Napomena servisera:</b> $(HtmlEnc $note)</p>" }
+
+    # radni nalog
+    $woHtml = ''
+    $items = @($sync.WorkItems | Where-Object { $_ })
+    if ($items.Count) {
+        $sb = New-Object System.Text.StringBuilder
+        [void]$sb.Append("<h2>Radni nalog</h2><table><tr><th>Usluga / materijal</th><th class='num'>Kol.</th><th class='num'>Cijena</th><th class='num'>Iznos</th></tr>")
+        $sub = 0.0
+        foreach ($it in $items) { $q = [double]$it.Kolicina; $c = [double]$it.Cijena; $s = $q * $c; $sub += $s; [void]$sb.Append(("<tr><td>{0}</td><td class='num'>{1:0.##}</td><td class='num'>{2:N2}</td><td class='num'>{3:N2}</td></tr>" -f (HtmlEnc $it.Usluga), $q, $c, $s)) }
+        $disc = 0.0; try { $disc = [double]$sync.Discount } catch {}
+        $tot = $sub * (1 - $disc / 100)
+        if ($disc -gt 0) { [void]$sb.Append(("<tr><td colspan='3'>Popust {0:0.##}%</td><td class='num'>-{1:N2}</td></tr>" -f $disc, ($sub - $tot))) }
+        [void]$sb.Append(("<tr class='tot'><td colspan='3'>UKUPNO</td><td class='num'>{0:N2} {1}</td></tr></table>" -f $tot, (HtmlEnc $Valuta)))
+        $woHtml = $sb.ToString()
+    }
+
+    $secRows = ($SecFind | Where-Object { $_.Nivo -ne 'OK' -or $_.Max -gt 0 } | ForEach-Object { "<tr class='$($_.Nivo)'><td>$(HtmlEnc $_.Oblast)</td><td><b>$($_.Nivo)</b></td><td>$(HtmlEnc $_.Nalaz)</td></tr>" }) -join ''
+    $hRows = ($Health | ForEach-Object { "<tr class='$($_.Nivo)'><td style='width:120px'><b>$($_.Nivo)</b></td><td>$(HtmlEnc $_.Opis)</td></tr>" }) -join ''
+
+    $logoUri = Get-LogoDataUri; $logoHtml = ''
+    if ($logoUri) { $logoHtml = "<img class='logo' src='$logoUri' alt=''>" }
+    $clientHtml = ''
+    $cp = @(); if ($client) { $cp += "Klijent: <b>$(HtmlEnc $client)</b>" }; if ($phone) { $cp += "tel. $(HtmlEnc $phone)" }
+    if ($cp.Count) { $clientHtml = "<div class='sub'>" + ($cp -join ' &middot; ') + '</div>' }
+    $contact = (@($sync.FirmaAdresa, $sync.FirmaTelefon, $sync.FirmaEmail) | Where-Object { $_ } | ForEach-Object { HtmlEnc $_ }) -join ' &middot; '
+    $contactHtml = ''; if ($contact) { $contactHtml = "<span class='contact'>$contact</span>" }
+
+    $css = @"
+<style>
+*{box-sizing:border-box}body{font-family:"Segoe UI",Arial,sans-serif;margin:0;background:#f3f5f8;color:#1b2430}
+.wrap{max-width:1000px;margin:24px auto;background:#fff;padding:32px 36px;border-radius:12px;box-shadow:0 2px 14px rgba(0,0,0,.07)}
+.head{display:flex;justify-content:space-between;align-items:flex-start;border-bottom:3px solid #2f81f7;padding-bottom:16px;margin-bottom:6px}
+h1{margin:0;font-size:24px}.sub{color:#5b6573;margin-top:6px;font-size:14px}
+.brand{text-align:right;font-weight:700;color:#2f81f7;font-size:19px}.brand span{display:block;font-weight:400;color:#5b6573;font-size:13px;margin-top:4px}
+.brand span.contact{font-size:12px;margin-top:2px}.logo{max-height:56px;max-width:200px;display:block;margin:0 0 6px auto}
+.scorebox{display:flex;align-items:center;gap:20px;margin:20px 0}
+.score{width:104px;height:104px;border-radius:50%;display:flex;flex-direction:column;align-items:center;justify-content:center;color:#fff;background:$boja}
+.score b{font-size:34px;line-height:1}.score span{font-size:11px;opacity:.9}
+h2{font-size:14px;margin:26px 0 10px;color:#2f81f7;text-transform:uppercase;letter-spacing:.05em}
+table{border-collapse:collapse;width:100%;font-size:13px}th,td{border:1px solid #e1e5eb;padding:6px 9px;text-align:left;vertical-align:top}
+th{background:#f1f4f8;font-weight:600}td.num,th.num{text-align:right;white-space:nowrap}
+td.good{color:#15803d;font-weight:700}td.bad{color:#b91c1c;font-weight:700}tr.tot td{font-weight:700;font-size:15px;background:#f1f4f8}
+tr.KRITICNO td{background:#fde4e2}tr.UPOZORENJE td{background:#fff3d6}tr.OK td{background:#e3f6e8}tr.INFO td{background:#eef1f5}
+.muted{color:#8a93a0}ul{font-size:13px}li{margin:3px 0}
+.foot{margin-top:30px;color:#8a93a0;font-size:12px;text-align:center}
+.pb{break-before:page;page-break-before:always}
+@page{size:A4;margin:12mm}@media print{body{background:#fff}.wrap{box-shadow:none;margin:0;max-width:none;padding:0}}
+</style>
+"@
+    $page = @"
+<!DOCTYPE html><html lang="bs"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Servisni dosije - $(HtmlEnc $Sys.Racunar)</title>$css</head><body><div class="wrap">
+<div class="head"><div><h1>Servisni dosije</h1>$clientHtml
+<div class="sub">$(HtmlEnc "$($Sys.Proizvodjac) $($Sys.Model)") &middot; S/N $(HtmlEnc $Sys.'Serijski broj') &middot; $(HtmlEnc $Sys.Windows)</div></div>
+<div class="brand">$logoHtml$(HtmlEnc $Firma)$contactHtml<span>$(Get-Date -Format 'dd.MM.yyyy HH:mm')</span></div></div>
+<div class="scorebox"><div class="score"><b>$SecScore</b><span>/ 100</span></div>
+<div style="font-size:14px;color:#3a4654">Sigurnosna ocjena sistema.<br>Dolje: prije/poslije, uradjeni koraci, radni nalog, sigurnost i zdravlje sistema.</div></div>
+$cmpHtml
+<h2>Uradjeni servisni koraci</h2>$doneHtml$noteHtml
+$woHtml
+<h2>Sigurnost - nalazi</h2><table><tr><th style="width:150px">Oblast</th><th style="width:110px">Status</th><th>Nalaz</th></tr>$secRows</table>
+<h2>Zdravlje sistema</h2><table>$hRows</table>
+<div class="pb"></div>
+<h2>Tehnicki detalji</h2>$(ConvertTo-KVTable $Sys)
+<h2>Diskovi</h2>$(ConvertTo-HtmlTable $Disks)
+<h2>Particije</h2>$(ConvertTo-HtmlTable $Vols)
+<h2>Mreza</h2>$(ConvertTo-HtmlTable $Net)
+<div class="foot">Generisao $(HtmlEnc $Firma) Servis Toolkit v$Verzija</div></div></body></html>
+"@
+    $base = 'Servisni_dosije_{0}_{1}' -f $PC, (Get-Date -Format 'yyyy-MM-dd_HH-mm')
+    $htmlPath = Join-Path $ReportDir ($base + '.html')
+    [System.IO.File]::WriteAllText($htmlPath, $page, (New-Object System.Text.UTF8Encoding($true)))
+    $out = $htmlPath
+    if ($sync.GenerisiPDF) { $pp = Join-Path $ReportDir ($base + '.pdf'); if (Convert-HtmlToPdf $htmlPath $pp) { $out = $pp } }
+    if ($sync.SessionDir) { try { New-Item -ItemType Directory -Path $sync.SessionDir -Force | Out-Null; Copy-Item -LiteralPath $out -Destination $sync.SessionDir -Force } catch {} }
+    return $out
+}
+
+function Task-MasterReport {
+    Add-DoneKey 'diag'
+    Log 'Pravim master izvjestaj (hardver + sigurnost + zdravlje + prije/poslije)...' 'dim'
+    $sys   = Get-SystemData
+    $disks = @(Get-DiskData)
+    $vols  = @(Get-VolumeData)
+    $net   = @(Get-NetData)
+    $devs  = @(Get-ProblemDevices)
+    $health = @(Get-Findings -Sys $sys -Disks $disks -Vols $vols -Devices $devs)
+    Log 'Sigurnosni dio...' 'dim'
+    $sec = @(Get-AuditFindings)
+    $max = ($sec | Measure-Object Max -Sum).Sum; $earn = ($sec | Measure-Object Earned -Sum).Sum
+    $score = 0; if ($max -gt 0) { $score = [int][math]::Round($earn / $max * 100) }
+    $out = New-MasterReport $sys $disks $vols $net $health $sec $score
+    Log "Master izvjestaj: $out" 'ok'
+    try { Start-Process $out } catch {}
+    Add-Done ('Master izvjestaj (sigurnosna ocjena {0}/100)' -f $score) 'masterreport'
+    $sync.ResultMsg = "Master izvjestaj je gotov i otvoren.`n`nSadrzi: hardver, prije/poslije, uradjene korake, radni nalog, sigurnost ($score/100) i zdravlje sistema.`nSacuvan u folderu izvjestaja."
+}
+
+# ---- INVENTAR (hardver + softver) ----
+function Task-Inventory {
+    Log 'Popisujem hardver i softver...' 'dim'
+    $sys = Get-SystemData
+    $base = 'Inventar_{0}_{1}' -f $PC, (Get-Date -Format 'yyyy-MM-dd_HH-mm')
+    $dir = Join-Path $ReportDir $base
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+
+    # monitori
+    $mons = @()
+    try {
+        $mons = @(Get-CimInstance -Namespace root\wmi -ClassName WmiMonitorID -ErrorAction Stop | ForEach-Object {
+            $name = -join ($_.UserFriendlyName | Where-Object { $_ -gt 0 } | ForEach-Object { [char]$_ })
+            $serial = -join ($_.SerialNumberID | Where-Object { $_ -gt 0 } | ForEach-Object { [char]$_ })
+            [pscustomobject]@{ 'Monitor' = $name; 'Serijski' = $serial; 'Godina' = $_.YearOfManufacture }
+        })
+    } catch {}
+
+    # hardver kao kljuc/vrijednost
+    $hw = [ordered]@{}
+    foreach ($p in $sys.PSObject.Properties) { $hw[$p.Name] = $p.Value }
+    if ($mons.Count) { $hw['Monitori'] = (($mons | ForEach-Object { ('{0} (S/N {1})' -f $_.Monitor, $_.Serijski).Trim() }) -join '; ') }
+    ($hw.GetEnumerator() | ForEach-Object { [pscustomobject]@{ Stavka = $_.Key; Vrijednost = $_.Value } }) |
+        Export-Csv (Join-Path $dir 'hardver.csv') -NoTypeInformation -UseCulture -Encoding UTF8
+
+    $disks = @(Get-DiskData); $disks | Export-Csv (Join-Path $dir 'diskovi.csv') -NoTypeInformation -UseCulture -Encoding UTF8
+    $net = @(Get-NetData);   $net   | Export-Csv (Join-Path $dir 'mreza.csv') -NoTypeInformation -UseCulture -Encoding UTF8
+    Log 'Citam instalirane programe...' 'dim'
+    $progs = @(Get-InstalledPrograms)
+    $progs | Select-Object Naziv, Verzija, Izdavac, Instalirano, VelicinaMB, Tip | Export-Csv (Join-Path $dir 'programi.csv') -NoTypeInformation -UseCulture -Encoding UTF8
+
+    # kratak PDF/HTML pregled
+    $logoUri = Get-LogoDataUri; $logoHtml = ''; if ($logoUri) { $logoHtml = "<img src='$logoUri' style='max-height:48px;float:right'>" }
+    $css = '<style>body{font-family:Segoe UI,Arial;margin:28px;color:#1b2430}h1{font-size:22px}h2{color:#2f81f7;font-size:14px;text-transform:uppercase;margin-top:22px}table{border-collapse:collapse;width:100%;font-size:12px}th,td{border:1px solid #e1e5eb;padding:5px 8px;text-align:left}th{background:#f1f4f8}</style>'
+    $html = "<!DOCTYPE html><html lang='bs'><head><meta charset='utf-8'>$css</head><body>$logoHtml<h1>Inventar racunara</h1><p>$(HtmlEnc "$($sys.Proizvodjac) $($sys.Model)") &middot; S/N $(HtmlEnc $sys.'Serijski broj') &middot; $(Get-Date -Format 'dd.MM.yyyy HH:mm')</p>"
+    $html += '<h2>Hardver</h2>' + (ConvertTo-KVTable $sys)
+    if ($mons.Count) { $html += '<h2>Monitori</h2>' + (ConvertTo-HtmlTable $mons) }
+    $html += '<h2>Diskovi</h2>' + (ConvertTo-HtmlTable $disks)
+    $html += ('<h2>Instalirani programi ({0})</h2>' -f $progs.Count) + (ConvertTo-HtmlTable ($progs | Select-Object Naziv, Verzija, Izdavac, Instalirano, Tip))
+    $html += '</body></html>'
+    $htmlPath = Join-Path $dir ('Inventar_' + $PC + '.html')
+    [System.IO.File]::WriteAllText($htmlPath, $html, (New-Object System.Text.UTF8Encoding($true)))
+    if ($sync.GenerisiPDF) { $pp = Join-Path $dir ('Inventar_' + $PC + '.pdf'); Convert-HtmlToPdf $htmlPath $pp | Out-Null }
+
+    Log ('Inventar sacuvan: {0}' -f $dir) 'ok'
+    Log ('Hardver, diskovi, mreza, monitori i {0} programa u CSV + pregled.' -f $progs.Count) 'info'
+    try { Start-Process $dir } catch {}
+    Add-Done ('Inventar racunara ({0} programa)' -f $progs.Count) 'inventory'
+    $sync.ResultMsg = "Inventar je gotov.`n`nU folderu: hardver.csv, diskovi.csv, mreza.csv, programi.csv + HTML/PDF pregled.`n$dir"
+}
+
+# ---- BENCHMARK ----
+function Measure-CpuScore {
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $x = 0.0
+    for ($i = 1; $i -le 8000000; $i++) { $x += [math]::Sqrt($i) + [math]::Sin($i) }
+    $sw.Stop()
+    $ms = [math]::Max(1, $sw.Elapsed.TotalMilliseconds)
+    return [pscustomobject]@{ Ms = [int]$ms; Score = [int][math]::Round(8000000 / $ms) }  # k-op/s
+}
+function Measure-RamScore {
+    $n = 48MB
+    $a = New-Object byte[] $n
+    $b = New-Object byte[] $n
+    (New-Object Random).NextBytes($a)
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    for ($i = 0; $i -lt 8; $i++) { [System.Array]::Copy($a, $b, $n) }
+    $sw.Stop()
+    $mb = ($n / 1MB) * 8
+    $mbs = [int]($mb / [math]::Max(0.001, $sw.Elapsed.TotalSeconds))
+    return [pscustomobject]@{ MBs = $mbs }
+}
+function Measure-DiskScore {
+    param([string]$Dir)
+    $f = Join-Path $Dir ('kt_bench_' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.tmp')
+    $n = 128MB
+    $buf = New-Object byte[] (4MB)
+    (New-Object Random).NextBytes($buf)
+    $wrote = 0L
+    $res = [pscustomobject]@{ WriteMBs = 0; ReadMBs = 0 }
+    try {
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $fs = [System.IO.File]::Create($f)
+        try { while ($wrote -lt $n) { $fs.Write($buf, 0, $buf.Length); $wrote += $buf.Length }; $fs.Flush($true) } finally { $fs.Close() }
+        $sw.Stop()
+        $res.WriteMBs = [int](($wrote / 1MB) / [math]::Max(0.001, $sw.Elapsed.TotalSeconds))
+        $sw2 = [System.Diagnostics.Stopwatch]::StartNew()
+        $fs2 = [System.IO.File]::OpenRead($f); $read = 0L
+        try { while (($r = $fs2.Read($buf, 0, $buf.Length)) -gt 0) { $read += $r } } finally { $fs2.Close() }
+        $sw2.Stop()
+        $res.ReadMBs = [int](($read / 1MB) / [math]::Max(0.001, $sw2.Elapsed.TotalSeconds))
+    } catch { Log ('Disk test greska: ' + $_.Exception.Message) 'warn' }
+    finally { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
+    return $res
+}
+
+function Task-Benchmark {
+    Section 'Benchmark'
+    Log 'CPU test...' 'dim';  $cpu = Measure-CpuScore
+    Log ('CPU:   {0} k-op/s  ({1} ms)' -f $cpu.Score, $cpu.Ms) 'info'
+    Log 'RAM test...' 'dim';  $ram = Measure-RamScore
+    Log ('RAM:   {0} MB/s (kopiranje)' -f $ram.MBs) 'info'
+    Log 'Disk test (sistemski disk)...' 'dim'; $disk = Measure-DiskScore $ReportDir
+    Log ('Disk:  pisanje {0} MB/s, citanje {1} MB/s' -f $disk.WriteMBs, $disk.ReadMBs) 'info'
+    $dr = 'nepoznato'
+    if ($disk.WriteMBs -ge 300) { $dr = 'brz SSD (NVMe/SATA)' } elseif ($disk.WriteMBs -ge 80) { $dr = 'SATA SSD/osrednje' } elseif ($disk.WriteMBs -gt 0) { $dr = 'spor disk (vjerovatno HDD)' }
+    Section 'Ocjena'
+    Log ('Disk: {0}' -f $dr) $(if ($disk.WriteMBs -ge 300) { 'ok' } elseif ($disk.WriteMBs -ge 80) { 'info' } else { 'warn' })
+
+    $cur = @{ Cpu = $cpu.Score; Ram = $ram.MBs; DiskW = $disk.WriteMBs; DiskR = $disk.ReadMBs }
+    $cmp = ''
+    if ($sync.BenchLast) {
+        $p = $sync.BenchLast
+        $f = { param($new, $old, $u) if ($old -gt 0) { $d = [int]((($new - $old) / [double]$old) * 100); $sign = ''; if ($d -gt 0) { $sign = '+' }; return (" (prije {0} {2}, {1}{3}%)" -f $old, $sign, $u, $d) } return '' }
+        $cmp = 'Poredjenje sa prethodnim mjerenjem:'
+        Log ('CPU  {0} k-op/s{1}' -f $cur.Cpu, (& $f $cur.Cpu $p.Cpu 'k-op/s')) 'info'
+        Log ('Disk pisanje {0} MB/s{1}' -f $cur.DiskW, (& $f $cur.DiskW $p.DiskW 'MB/s')) 'info'
+    }
+    $sync.BenchLast = $cur
+    Add-Done ('Benchmark: CPU {0} k-op/s, RAM {1} MB/s, disk W/R {2}/{3} MB/s' -f $cur.Cpu, $cur.Ram, $cur.DiskW, $cur.DiskR) 'benchmark'
+    $sync.ResultMsg = "Benchmark gotov.`n`nCPU: $($cur.Cpu) k-op/s`nRAM: $($cur.Ram) MB/s`nDisk: pisanje $($cur.DiskW) MB/s, citanje $($cur.DiskR) MB/s`nDisk tip: $dr`n`nPokreni ponovo nakon zamjene dijela da vidis razliku."
+}
+
+# ---- ZAKAZANO ODRZAVANJE ----
+$MaintTaskName = 'KestrelTech Odrzavanje'
+function Task-ScheduleMaint {
+    param([string]$Mode)
+    if ($Mode -eq 'remove') {
+        Run-Native 'schtasks.exe' @('/delete', '/tn', $MaintTaskName, '/f') | Out-Null
+        Log 'Zakazano odrzavanje uklonjeno.' 'ok'; Add-Done 'Uklonjeno zakazano odrzavanje' 'maintenance'; return
+    }
+    $script = Join-Path $Root 'odrzavanje.ps1'
+    $body = @'
+# KestrelTech automatsko odrzavanje (generisano)
+$log = Join-Path $PSScriptRoot ('Izvjestaji\odrzavanje_' + (Get-Date -Format 'yyyy-MM-dd_HH-mm') + '.txt')
+New-Item -ItemType Directory -Path (Split-Path $log) -Force -ErrorAction SilentlyContinue | Out-Null
+function W($t){ Add-Content -Path $log -Value ('[{0}] {1}' -f (Get-Date -Format 'HH:mm:ss'), $t) }
+W 'Pocetak odrzavanja'
+$free0 = (Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$env:SystemDrive'").FreeSpace
+foreach ($p in @($env:TEMP, "$env:windir\Temp", "$env:windir\SoftwareDistribution\Download")) {
+    if (Test-Path -LiteralPath $p) { Get-ChildItem -LiteralPath $p -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue }
+}
+Remove-Item "$env:ProgramData\Microsoft\Windows\WER\ReportArchive\*" -Recurse -Force -ErrorAction SilentlyContinue
+$free1 = (Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$env:SystemDrive'").FreeSpace
+W ('Oslobodjeno MB: ' + [math]::Round(([math]::Max(0,$free1-$free0))/1MB))
+try { Start-MpScan -ScanType QuickScan -ErrorAction Stop; W 'Defender brzo skeniranje OK' } catch { W 'Defender scan preskocen' }
+W 'Kraj odrzavanja'
+'@
+    [System.IO.File]::WriteAllText($script, $body, (New-Object System.Text.UTF8Encoding($true)))
+    $sc = 'MONTHLY'; $extra = @('/d', '1')
+    if ($Mode -eq 'weekly') { $sc = 'WEEKLY'; $extra = @('/d', 'SUN') }
+    $tr = 'powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}"' -f $script
+    $code = Run-Native 'schtasks.exe' (@('/create', '/tn', $MaintTaskName, '/tr', $tr, '/sc', $sc) + $extra + @('/st', '09:00', '/rl', 'HIGHEST', '/f'))
+    if ($code -eq 0) {
+        Log ('Zakazano {0} odrzavanje (ciscenje + brzo skeniranje) u 09:00. Izvjestaji idu u folder Izvjestaji.' -f $(if ($sc -eq 'WEEKLY') { 'sedmicno' } else { 'mjesecno' })) 'ok'
+        Add-Done 'Postavljeno zakazano odrzavanje' 'maintenance'
+    } else { Log ('Zakazivanje nije uspjelo (kod {0}).' -f $code) 'err' }
+}
+
+# ---- AUTO-DOWNLOAD ALATA ----
+function Task-DownloadTools {
+    $dir = Join-Path $Root 'Alati'
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
+    $list = @(
+        @{ N = 'Sysinternals Suite'; U = 'https://download.sysinternals.com/files/SysinternalsSuite.zip'; F = 'SysinternalsSuite.zip'; Z = $true },
+        @{ N = 'AdwCleaner';         U = 'https://downloads.malwarebytes.com/file/adwcleaner';            F = 'AdwCleaner.exe';          Z = $false }
+    )
+    foreach ($t in $list) {
+        Section $t.N
+        $dest = Join-Path $dir $t.F
+        try {
+            Log ('Preuzimam ' + $t.N + '...') 'dim'
+            Invoke-WebRequest -Uri $t.U -OutFile $dest -UseBasicParsing -TimeoutSec 180 -ErrorAction Stop
+            if ($t.Z) {
+                $sub = Join-Path $dir ($t.F -replace '\.zip$', '')
+                New-Item -ItemType Directory -Path $sub -Force | Out-Null
+                Expand-Archive -LiteralPath $dest -DestinationPath $sub -Force
+                Remove-Item -LiteralPath $dest -Force -ErrorAction SilentlyContinue
+                Log ('{0} raspakovan u Alati.' -f $t.N) 'ok'
+            } else { Log ('{0} preuzet u Alati.' -f $t.N) 'ok' }
+        } catch { Log ('{0}: preuzimanje nije uspjelo ({1}).' -f $t.N, $_.Exception.Message) 'warn' }
+    }
+    Log 'Gotovo. Alati su u folderu Alati (pokreces ih preko "Pokreni alat sa USB-a").' 'ok'
+    Add-Done 'Preuzeti alati (Sysinternals, AdwCleaner)' 'tools'
+}
+
 }   # kraj WorkerBlock
 
 # Iste funkcije (startup, sesija...) su dostupne i interfejsu
@@ -4222,6 +4632,90 @@ try {
 # ---------------------------------------------------------------------
 #  Meni (dugmad)
 # ---------------------------------------------------------------------
+$QuickFixXaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Brzi popravci" Width="730" Height="560" MinWidth="520" MinHeight="380"
+        WindowStartupLocation="CenterOwner" Background="#070B14" Foreground="#E6F4FA"
+        FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True">
+  <Window.Resources><!--COMMON--></Window.Resources>
+  <Grid Margin="16">
+    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+    <TextBlock Grid.Row="0" Text="Jedan klik = jedan popravak. Pokrece se odmah, rezultat ide u konzolu." Foreground="#8B949E" TextWrapping="Wrap" Margin="2,0,2,12"/>
+    <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+      <WrapPanel x:Name="Grid" Orientation="Horizontal"/>
+    </ScrollViewer>
+    <DockPanel Grid.Row="2" Margin="0,12,0,0">
+      <TextBlock DockPanel.Dock="Left" Foreground="#6E7681" FontSize="12" VerticalAlignment="Center" Text="Winsock i TCP/IP traze restart nakon popravke."/>
+      <Button x:Name="CloseBtn" Content="Zatvori" Style="{StaticResource Btn}" HorizontalAlignment="Right"/>
+    </DockPanel>
+  </Grid>
+</Window>
+'@
+
+$SettingsXaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Postavke i zastita" Width="560" SizeToContent="Height" WindowStartupLocation="CenterOwner"
+        ResizeMode="NoResize" ShowInTaskbar="False" Background="#0B1422" Foreground="#E6F4FA"
+        FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True">
+  <Window.Resources><!--COMMON--></Window.Resources>
+  <StackPanel Margin="22">
+    <TextBlock Text="BRENDIRANJE (ide u izvjestaje za klijenta)" FontFamily="Consolas" FontSize="11" FontWeight="Bold" Foreground="#4FD1F0" Margin="0,0,0,8"/>
+    <Grid>
+      <Grid.ColumnDefinitions><ColumnDefinition Width="150"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+      <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+      <TextBlock Grid.Row="0" Grid.Column="0" Text="Naziv firme" VerticalAlignment="Center" Foreground="#8B949E" Margin="0,4"/>
+      <TextBox   Grid.Row="0" Grid.Column="1" x:Name="FirmaTb" Margin="0,4"/>
+      <TextBlock Grid.Row="1" Grid.Column="0" Text="Adresa" VerticalAlignment="Center" Foreground="#8B949E" Margin="0,4"/>
+      <TextBox   Grid.Row="1" Grid.Column="1" x:Name="AdrTb" Margin="0,4"/>
+      <TextBlock Grid.Row="2" Grid.Column="0" Text="Telefon" VerticalAlignment="Center" Foreground="#8B949E" Margin="0,4"/>
+      <TextBox   Grid.Row="2" Grid.Column="1" x:Name="TelTb" Margin="0,4"/>
+      <TextBlock Grid.Row="3" Grid.Column="0" Text="Email" VerticalAlignment="Center" Foreground="#8B949E" Margin="0,4"/>
+      <TextBox   Grid.Row="3" Grid.Column="1" x:Name="MailTb" Margin="0,4"/>
+      <TextBlock Grid.Row="4" Grid.Column="0" Text="Valuta" VerticalAlignment="Center" Foreground="#8B949E" Margin="0,4"/>
+      <TextBox   Grid.Row="4" Grid.Column="1" x:Name="CurTb" Width="80" HorizontalAlignment="Left" Margin="0,4"/>
+    </Grid>
+    <TextBlock Text="Logo: stavi logo.png pored skripte (pojavi se u izvjestaju)." Foreground="#6E7681" FontSize="12" Margin="0,8,0,0"/>
+
+    <Border Height="1" Background="#1C3550" Margin="0,16"/>
+    <TextBlock Text="ZASTITA ALATA" FontFamily="Consolas" FontSize="11" FontWeight="Bold" Foreground="#4FD1F0" Margin="0,0,0,8"/>
+    <CheckBox x:Name="PinChk" Content="Trazi PIN pri pokretanju alata" Foreground="#C9D1D9"/>
+    <Grid Margin="0,8,0,0">
+      <Grid.ColumnDefinitions><ColumnDefinition Width="150"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+      <TextBlock Grid.Column="0" Text="PIN (4-12 cifara)" VerticalAlignment="Center" Foreground="#8B949E"/>
+      <PasswordBox Grid.Column="1" x:Name="PinBox" Background="#04070D" Foreground="#E6F4FA" BorderBrush="#1C3550" CaretBrush="#00E5FF" Padding="6,5"/>
+    </Grid>
+    <TextBlock x:Name="PinNote" Foreground="#6E7681" FontSize="12" Margin="0,6,0,0" TextWrapping="Wrap"/>
+
+    <Border Height="1" Background="#1C3550" Margin="0,16"/>
+    <Button x:Name="ToolsBtn" Content="Preuzmi alate u Alati (Sysinternals, AdwCleaner)" Style="{StaticResource Btn}" HorizontalAlignment="Left" Margin="0"/>
+
+    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,18,0,0">
+      <Button x:Name="CancelBtn" Content="Odustani" Style="{StaticResource Btn}" IsCancel="True"/>
+      <Button x:Name="SaveBtn" Content="Sacuvaj" Style="{StaticResource Primary}"/>
+    </StackPanel>
+  </StackPanel>
+</Window>
+'@
+
+$PinXaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Zakljucano" Width="360" SizeToContent="Height" WindowStartupLocation="CenterScreen"
+        ResizeMode="NoResize" ShowInTaskbar="False" WindowStyle="ToolWindow" Background="#0B1422" Foreground="#E6F4FA"
+        FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True">
+  <Window.Resources><!--COMMON--></Window.Resources>
+  <StackPanel Margin="22">
+    <TextBlock x:Name="Msg" Text="Unesi PIN za pristup alatu:" Margin="0,0,0,10"/>
+    <PasswordBox x:Name="PinBox" Background="#04070D" Foreground="#E6F4FA" BorderBrush="#1C3550" CaretBrush="#00E5FF" Padding="6,6" FontSize="16"/>
+    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,16,0,0">
+      <Button x:Name="OkBtn" Content="Otkljucaj" Style="{StaticResource Primary}" IsDefault="True"/>
+    </StackPanel>
+  </StackPanel>
+</Window>
+'@
+
 $Actions = @(
     @{ G = 'DIJAGNOSTIKA'; Id = 'quick';      T = 'Brzi pregled sistema';         I = 0xE946; Tip = 'Hardver, Windows, aktivacija, diskovi, mreza i nalazi. Nista ne mijenja.' },
     @{ G = 'DIJAGNOSTIKA'; Id = 'disk';       T = 'Zdravlje diskova';             I = 0xEDA2; Tip = 'SMART, temperatura, istrosenost SSD-a, greske citanja, slobodan prostor.' },
@@ -4256,7 +4750,13 @@ $Actions = @(
     @{ G = 'ALATI';        Id = 'sysapps';    T = 'Windows alati';                I = 0xE713; Tip = 'Device Manager, Disk Management, Event Viewer, servisi...' },
     @{ G = 'O ALATU';      Id = 'update';     T = 'Provjeri azuriranje';          I = 0xE895; Tip = 'Provjerava da li postoji nova verzija alata i instalira je.' },
     @{ G = 'O ALATU';      Id = 'bugreport';  T = 'Prijavi gresku';               I = 0xEBE8; Tip = 'Spakuje opis, verziju, podatke o sistemu i log u ZIP (bez lozinki i podataka klijenta).' },
-    @{ G = 'O ALATU';      Id = 'package';    T = 'Paket za testere / objavu';    I = 0xE7B8; Tip = 'Cist ZIP alata bez podataka klijenata + fajlovi za objavu azuriranja (verzija.json).' }
+    @{ G = 'O ALATU';      Id = 'package';    T = 'Paket za testere / objavu';    I = 0xE7B8; Tip = 'Cist ZIP alata bez podataka klijenata + fajlovi za objavu azuriranja (verzija.json).' },
+    @{ G = 'ULTIMATE';     Id = 'quickfix';   T = 'Brzi popravci';                I = 0xEC7A; Tip = 'Jedan klik popravci: spooler, Explorer, DNS, Winsock, Start/Search, pretraga, temp...' },
+    @{ G = 'ULTIMATE';     Id = 'masterreport'; T = 'Master izvjestaj (sve)';      I = 0xE9F9; Tip = 'Jedan PDF: hardver + prije/poslije + uradjeno + radni nalog + sigurnost + zdravlje.' },
+    @{ G = 'ULTIMATE';     Id = 'inventory';  T = 'Inventar racunara';            I = 0xE8EF; Tip = 'Hardver, diskovi, mreza, monitori i svi programi u CSV + PDF pregled.' },
+    @{ G = 'ULTIMATE';     Id = 'benchmark';  T = 'Brzi benchmark';               I = 0xE9D9; Tip = 'CPU, RAM i disk brzina + poredjenje prije/poslije servisa.' },
+    @{ G = 'ULTIMATE';     Id = 'maintenance'; T = 'Zakazano odrzavanje';         I = 0xE823; Tip = 'Automatsko ciscenje + brzo skeniranje po rasporedu (mjesecno/sedmicno).' },
+    @{ G = 'ULTIMATE';     Id = 'settings';   T = 'Postavke i zastita';           I = 0xE713; Tip = 'Brendiranje (firma, logo), PIN zastita pokretanja, preuzimanje alata.' }
 )
 
 $NavButtons = New-Object System.Collections.Generic.List[object]
@@ -5746,6 +6246,147 @@ function Open-SysApps {
 # ---------------------------------------------------------------------
 #  Akcije dugmadi
 # ---------------------------------------------------------------------
+# ---------------------------------------------------------------------
+#  v3.4: Brzi popravci / Postavke+PIN (UI)
+# ---------------------------------------------------------------------
+function Get-PinHash {
+    param([string]$Pin)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { return (($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes('KT:' + $Pin)) | ForEach-Object { $_.ToString('x2') }) -join '') }
+    finally { $sha.Dispose() }
+}
+
+function Request-Pin {
+    param([string]$Hash)
+    for ($i = 3; $i -ge 1; $i--) {
+        $d = New-Window $PinXaml
+        $box = $d.FindName('PinBox')
+        if ($i -lt 3) { $d.FindName('Msg').Text = ('Pogresan PIN. Preostalo pokusaja: {0}' -f $i) }
+        $d.FindName('OkBtn').Add_Click({ [System.Windows.Window]::GetWindow($this).DialogResult = $true })
+        $d.Add_Loaded({ $box.Focus() })
+        $ok = $d.ShowDialog()
+        if (-not $ok) { return $false }
+        if ((Get-PinHash $box.Password) -eq $Hash) { return $true }
+    }
+    return $false
+}
+
+function Apply-StartupPrefs {
+    $p = Get-ToolPrefs
+    if ($p.Firma)        { Set-Variable -Name Firma  -Value ([string]$p.Firma)  -Scope Script; $sync.Firma = [string]$p.Firma; if ($BrandName) { $BrandName.Text = ([string]$p.Firma).ToUpper() } }
+    if ($p.FirmaAdresa)  { $sync.FirmaAdresa  = [string]$p.FirmaAdresa }
+    if ($p.FirmaTelefon) { $sync.FirmaTelefon = [string]$p.FirmaTelefon }
+    if ($p.FirmaEmail)   { $sync.FirmaEmail   = [string]$p.FirmaEmail }
+    if ($p.Valuta)       { Set-Variable -Name Valuta -Value ([string]$p.Valuta) -Scope Script; $sync.Valuta = [string]$p.Valuta }
+    if ($p.PinEnabled -and $p.PinHash) {
+        if (-not (Request-Pin ([string]$p.PinHash))) {
+            [void][System.Windows.MessageBox]::Show('Pogresan PIN - alat se zatvara.', $Firma)
+            $script:PinFailed = $true
+            $window.Close()
+        }
+    }
+}
+
+function Show-Settings {
+    $p = Get-ToolPrefs
+    $d = New-Window $SettingsXaml
+    $d.Owner = $window
+    $FirmaTb = $d.FindName('FirmaTb'); $AdrTb = $d.FindName('AdrTb'); $TelTb = $d.FindName('TelTb')
+    $MailTb = $d.FindName('MailTb'); $CurTb = $d.FindName('CurTb'); $PinChk = $d.FindName('PinChk')
+    $PinBox = $d.FindName('PinBox'); $PinNote = $d.FindName('PinNote')
+    $FirmaTb.Text = [string]$sync.Firma
+    $AdrTb.Text   = [string]$sync.FirmaAdresa
+    $TelTb.Text   = [string]$sync.FirmaTelefon
+    $MailTb.Text  = [string]$sync.FirmaEmail
+    $CurTb.Text   = [string]$sync.Valuta
+    $PinChk.IsChecked = [bool]$p.PinEnabled
+    if ($p.PinHash) { $PinNote.Text = 'PIN je vec postavljen. Ostavi prazno da ga zadrzis, ili upisi novi da ga promijenis.' }
+    else { $PinNote.Text = 'Upisi PIN (samo cifre) ako hoces zakljucati pokretanje alata.' }
+
+    $script:WantTools = $false
+    $d.FindName('ToolsBtn').Add_Click({ $script:WantTools = $true; [System.Windows.Window]::GetWindow($this).DialogResult = $true })
+    $d.FindName('SaveBtn').Add_Click({ [System.Windows.Window]::GetWindow($this).DialogResult = $true })
+    $ok = $d.ShowDialog()
+    if (-not $ok) { return }
+
+    $vals = @{
+        Firma        = $FirmaTb.Text.Trim()
+        FirmaAdresa  = $AdrTb.Text.Trim()
+        FirmaTelefon = $TelTb.Text.Trim()
+        FirmaEmail   = $MailTb.Text.Trim()
+        Valuta       = $CurTb.Text.Trim()
+        PinEnabled   = [bool]$PinChk.IsChecked
+    }
+    $newPin = $PinBox.Password
+    if ($newPin) {
+        if ($newPin -notmatch '^\d{4,12}$') { Show-Info 'PIN mora biti 4 do 12 cifara. Postavke nisu sacuvane.' 'Postavke' $window; return }
+        $vals.PinHash = Get-PinHash $newPin
+    } elseif (-not $p.PinHash -and $vals.PinEnabled) {
+        Show-Info 'Ukljucio si PIN ali ga nisi upisao. Postavke nisu sacuvane.' 'Postavke' $window; return
+    }
+    Set-ToolPref $vals
+    # primijeni odmah
+    if ($vals.Firma) { Set-Variable -Name Firma -Value $vals.Firma -Scope Script; $sync.Firma = $vals.Firma; if ($BrandName) { $BrandName.Text = $vals.Firma.ToUpper() } }
+    $sync.FirmaAdresa = $vals.FirmaAdresa; $sync.FirmaTelefon = $vals.FirmaTelefon; $sync.FirmaEmail = $vals.FirmaEmail
+    if ($vals.Valuta) { Set-Variable -Name Valuta -Value $vals.Valuta -Scope Script; $sync.Valuta = $vals.Valuta }
+    Add-UiLog 'Postavke sacuvane.' 'ok'
+
+    if ($script:WantTools) {
+        if ($script:Job) { Show-Info 'Zadatak je vec u toku, sacekaj pa pokreni preuzimanje alata.' 'Alati' $window; return }
+        if (Ask 'Preuzeti Sysinternals Suite i AdwCleaner u folder Alati? (treba internet)' 'Alati') { Start-Task 'Preuzimanje alata' 'Task-DownloadTools' }
+    }
+}
+
+# ---- Brzi popravci (prozor sa dugmadima) ----
+$script:QFW = $null
+$QuickFixOrder = @(
+    @{ K = 'spooler';    I = 0xE749 }, @{ K = 'explorer';  I = 0xE7F4 }, @{ K = 'iconcache'; I = 0xE8B9 },
+    @{ K = 'searchidx';  I = 0xE721 }, @{ K = 'reregister'; I = 0xECAA }, @{ K = 'dns';       I = 0xE774 },
+    @{ K = 'iprenew';    I = 0xE968 }, @{ K = 'netreset';   I = 0xE839 }, @{ K = 'wukick';    I = 0xE777 },
+    @{ K = 'gpupdate';   I = 0xE713 }, @{ K = 'timesync';   I = 0xE823 }, @{ K = 'temp';      I = 0xE74D },
+    @{ K = 'winsock';    I = 0xE8CE }, @{ K = 'tcpip';      I = 0xE8CE }
+)
+
+function Start-QuickFix {
+    param([string]$Key)
+    if ($script:Job) { Show-Info 'Zadatak je vec u toku. Sacekaj da zavrsi.' 'Brzi popravci' ($(if ($script:QFW) { $script:QFW } else { $window })); return }
+    if (($Key -eq 'winsock' -or $Key -eq 'tcpip') -and -not (Ask ("{0}`n`nTrazi RESTART racunara nakon toga. Nastaviti?" -f $QuickFixNames[$Key]) 'Brzi popravci' ($(if ($script:QFW) { $script:QFW } else { $window })))) { return }
+    Start-Task ('Brzi popravak: ' + $QuickFixNames[$Key]) ("Task-QuickFix -Fix '{0}'" -f $Key)
+}
+
+function Show-QuickFixWindow {
+    if ($script:QFW -and $script:QFW.IsVisible) { [void]$script:QFW.Activate(); return }
+    $w = New-Window $QuickFixXaml
+    $w.Owner = $window
+    $w.Title = 'Brzi popravci  -  ' + $env:COMPUTERNAME
+    $grid = $w.FindName('Grid')
+    foreach ($qf in $QuickFixOrder) {
+        $sp = New-Object System.Windows.Controls.StackPanel
+        $sp.Orientation = 'Horizontal'
+        $ic = New-Object System.Windows.Controls.TextBlock
+        $ic.Text = [string][char]$qf.I
+        $ic.FontFamily = New-Object System.Windows.Media.FontFamily('Segoe MDL2 Assets')
+        $ic.FontSize = 16; $ic.Width = 26; $ic.Foreground = (Get-Brush '#4FD1F0')
+        $ic.VerticalAlignment = 'Center'
+        $tx = New-Object System.Windows.Controls.TextBlock
+        $tx.Text = [string]$QuickFixNames[$qf.K]
+        $tx.TextWrapping = 'Wrap'; $tx.VerticalAlignment = 'Center'
+        [void]$sp.Children.Add($ic); [void]$sp.Children.Add($tx)
+        $b = New-Object System.Windows.Controls.Button
+        $b.Style = $window.FindResource('GhostBtn')
+        $b.Content = $sp
+        $b.Tag = $qf.K
+        $b.Width = 212; $b.Height = 56; $b.Margin = New-Object System.Windows.Thickness(5)
+        $b.HorizontalContentAlignment = 'Left'
+        $b.Add_Click({ Start-QuickFix ([string]$this.Tag) })
+        [void]$grid.Children.Add($b)
+    }
+    $w.FindName('CloseBtn').Add_Click({ [System.Windows.Window]::GetWindow($this).Close() })
+    $w.Add_Closed({ $script:QFW = $null })
+    $script:QFW = $w
+    $w.Show()
+}
+
 function Invoke-Action {
     param([string]$Id)
     try {
@@ -5755,6 +6396,8 @@ function Invoke-Action {
             'tools'     { Open-Tools; return }
             'sysapps'   { Open-SysApps; return }
             'bugreport' { New-BugReport; return }
+            'quickfix'  { Show-QuickFixWindow; return }
+            'settings'  { Show-Settings; return }
         }
         if ($script:Job) { Show-Info 'Zadatak je vec u toku. Sacekaj da zavrsi ili klikni Prekini.'; return }
         Invoke-ActionCore $Id
@@ -5771,6 +6414,15 @@ function Invoke-ActionCore {
         'package' { Start-Task 'Paket za testere' 'Task-SharePackage' }
         'startup' { Start-Task 'Programi pri pokretanju' 'Task-Startup' }
         'debloat' { Start-Task 'Trazim bloatware' 'Task-DebloatScan' }
+        'masterreport' { Start-Task 'Master izvjestaj' 'Task-MasterReport' }
+        'inventory'    { Start-Task 'Inventar racunara' 'Task-Inventory' }
+        'benchmark'    { if (Ask 'Benchmark kratko optereti CPU, RAM i disk (par minuta). Pokrenuti?' 'Benchmark') { Start-Task 'Benchmark' 'Task-Benchmark' } }
+        'maintenance'  {
+            $m = Show-Choice 'Zakazano odrzavanje' 'Automatsko ciscenje + brzo skeniranje po rasporedu:' @('Mjesecno (preporuceno)', 'Sedmicno', 'Ukloni zakazano odrzavanje')
+            if ($m -lt 0) { return }
+            $mode = @('monthly', 'weekly', 'remove')[$m]
+            Start-Task 'Zakazano odrzavanje' 'Task-ScheduleMaint -Mode $P.M' @{ M = $mode }
+        }
         'secaudit' { Start-Task 'Sigurnosni audit' 'Task-SecurityAudit' }
         'hardening' {
             $sel = Show-Checklist 'Zastita (hardening)' 'Izaberi zastite koje ce se primijeniti. Preporuceno je vec oznaceno.' @(
@@ -5947,6 +6599,8 @@ $window.Add_Loaded({
         if ($window.Top -lt $wa.Top -or ($window.Top + $window.ActualHeight) -gt $wa.Bottom) { $window.Top = $wa.Top + [math]::Max(0, ($wa.Height - $window.ActualHeight) / 2) }
         if ($window.Left -lt $wa.Left -or ($window.Left + $window.ActualWidth) -gt $wa.Right) { $window.Left = $wa.Left + [math]::Max(0, ($wa.Width - $window.ActualWidth) / 2) }
     } catch {}
+    Apply-StartupPrefs
+    if ($script:PinFailed) { return }
     $timer.Start()
     Add-UiLog ('{0} Servis Toolkit v{1} pokrenut na {2}' -f $Firma, $Verzija, $env:COMPUTERNAME) 'head'
     Add-UiLog ('Izvjestaji: {0}' -f $ReportDir) 'dim'

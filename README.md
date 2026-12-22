@@ -8,7 +8,7 @@
 
 ## Pokretanje
 
-1. Preuzmi **[Kestrel-Servis_v3.3.zip](https://github.com/seckestrel/kestrel-servis/raw/main/preuzmi/Kestrel-Servis_v3.3.zip)** (alat + LibreHardwareMonitor, spremno za USB).
+1. Preuzmi **[Kestrel-Servis_v3.4.zip](https://github.com/seckestrel/kestrel-servis/raw/main/preuzmi/Kestrel-Servis_v3.4.zip)** (alat + LibreHardwareMonitor, spremno za USB).
 2. Desni klik na ZIP → **Properties** → oznaci **Unblock** → OK, pa raspakuj (najbolje na USB).
 3. Dupli klik na **`Pokreni-Servis.bat`** (trazi Administrator prava).
 
@@ -26,6 +26,7 @@ Alat se sam azurira: pri pokretanju provjeri `verzija.json` u ovom repozitoriju 
 | **Backup** | Drajveri, korisnicki podaci, Wi-Fi lozinke i licenca, BitLocker kljucevi, tacka vracanja |
 | **Programi** | Svi instalirani programi (64/32-bit, svi korisnici, Store) sa deinstalacijom, winget azuriranje i paketi |
 | **Klijent** | Radni nalog sa cjenovnikom (KM), **PDF izvjestaj** sa poredjenjem *prije / poslije* servisa |
+| **Ultimate** | Brzi popravci (1-klik), master izvjestaj (sve u jednom PDF), inventar racunara (CSV+PDF), benchmark, zakazano odrzavanje, postavke + PIN zastita |
 | **O alatu** | Provjera azuriranja, prijava greske, paket za testere |
 
 ## Za testere

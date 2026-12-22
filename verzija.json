@@ -1,12 +1,15 @@
 {
-  "verzija": "3.3",
-  "datum": "2026-12-15",
+  "verzija": "3.4",
+  "datum": "2026-12-22",
   "novosti": [
-    "Sigurnosni audit sa ocjenom 0-100 i PDF izvjestajem (Update, Defender, firewall, UAC, BitLocker, SMBv1, RDP, nalozi, autologon, AutoRun, hosts/proxy, daljinski pristup)",
-    "Hardening (zastita jednim klikom): firewall, SMBv1, SmartScreen, AutoRun, PUA zastita, LLMNR, Office makroi, anti-ransomware",
-    "Nova grupa SIGURNOST u meniju"
+    "Brzi popravci (jedan klik): spooler, Explorer, icon cache, DNS, obnova IP, Winsock/TCP-IP, Start/Search re-register, pretraga, Windows Update, gpupdate, sat, temp",
+    "Master izvjestaj - sve u jednom PDF: hardver + prije/poslije + uradjeno + radni nalog + sigurnost + zdravlje",
+    "Inventar racunara (hardver, diskovi, mreza, monitori, svi programi) u CSV + PDF pregled",
+    "Brzi benchmark (CPU/RAM/disk) sa poredjenjem prije/poslije",
+    "Zakazano odrzavanje (mjesecno/sedmicno) i auto-download alata (Sysinternals, AdwCleaner)",
+    "Postavke: brendiranje (firma, kontakt, logo) i PIN zastita pokretanja"
   ],
   "skripta": "https://raw.githubusercontent.com/seckestrel/kestrel-servis/main/servis.ps1",
-  "sha256": "7AE38D58E140EB1791D3759D38A2D5DF363ED8899C12749281FDDC53DFF96738",
+  "sha256": "96C97EDCB265E026AFFFEAFA871F8E444962C939A82A5BB67DF079EE50C9FC7B",
   "stranica": "https://github.com/seckestrel/kestrel-servis"
 }
